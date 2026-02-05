@@ -4,3 +4,6 @@ black>=24.0.0
 ruff>=0.6.0
 
 pandas-stubs
+
+# Optional: only used to silence CryptographyDeprecationWarning if you keep that import
+cryptography>=42.0.0

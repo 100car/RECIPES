@@ -40,9 +40,14 @@ import logging
 from pathlib import Path
 from datetime import datetime
 
+import yaml
+
 import warnings
-from cryptography.utils import CryptographyDeprecationWarning
-warnings.filterwarnings("ignore", category=CryptographyDeprecationWarning)
+try:
+    from cryptography.utils import CryptographyDeprecationWarning
+    warnings.filterwarnings("ignore", category=CryptographyDeprecationWarning)
+except ModuleNotFoundError:
+    pass
 
 # --- PyPDF2 compatibility shim (Camelot expects old PyPDF2 API) ---
 try:
@@ -68,11 +73,54 @@ import camelot
 import pdfplumber
 
 
-BASE_DIR = Path(r"FAKTURY")
-FROM_SELLER = BASE_DIR / "FROM_SELLER"
-TO_EXCEL = BASE_DIR / "TO_EXCEL"
-BAD_FAKTURY = BASE_DIR / "BAD_FAKTURY"
-LOG_DIR = BASE_DIR / "LOG"
+
+# ----------------------------
+# Config (fixed repo layout)
+# ----------------------------
+SCRIPT_DIR = Path(__file__).resolve().parent          # .../RECIPES/src
+PROJECT_ROOT = SCRIPT_DIR.parent                     # .../RECIPES
+
+def _deep_update(base: dict, override: dict) -> dict:
+    """Shallow+dict merge for config override."""
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            base[k] = _deep_update(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+def load_config() -> dict:
+    """
+    Reads global config from PROJECT_ROOT/config.yaml.
+    Optional local override: SCRIPT_DIR/config.yaml (future-proof).
+    """
+    global_cfg = PROJECT_ROOT / "config.yaml"
+    local_cfg = SCRIPT_DIR / "config.yaml"
+
+    if not global_cfg.exists():
+        raise FileNotFoundError(f"config.yaml not found at: {global_cfg}")
+
+    with global_cfg.open("r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+
+    if local_cfg.exists():
+        with local_cfg.open("r", encoding="utf-8") as f:
+            local = yaml.safe_load(f) or {}
+        cfg = _deep_update(cfg, local)
+
+    return cfg
+
+CFG = load_config()
+
+def resolve_from_root(p: str | Path) -> Path:
+    p = Path(p)
+    return p if p.is_absolute() else (PROJECT_ROOT / p)
+
+FROM_SELLER = resolve_from_root(CFG["paths"]["in_dir"])
+OUT_DIR = resolve_from_root(CFG["paths"]["out_dir"])
+TO_EXCEL = OUT_DIR  # keep legacy name, write xlsx into OUT
+BAD_FAKTURY = OUT_DIR / "BAD_FAKTURY"
+LOG_DIR = resolve_from_root(CFG["paths"]["log_dir"])
 
 TO_EXCEL.mkdir(parents=True, exist_ok=True)
 BAD_FAKTURY.mkdir(parents=True, exist_ok=True)
@@ -87,7 +135,7 @@ MAX_REASONABLE_TOTAL = 1_000_000_000  # 1e9
 # Logging (detailed file log + single-line console summary)
 # ----------------------------
 logger = logging.getLogger("pdf_to_excel")
-logger.setLevel(logging.INFO)
+logger.setLevel(getattr(logging, str(CFG.get("logging", {}).get("level", "INFO")).upper(), logging.INFO))
 
 log_path = LOG_DIR / f"pdf_to_excel_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
 
@@ -373,9 +421,17 @@ def parse_item_line(line: str) -> dict | None:
 
     # Some invoices split a suffix like "-SET"/"SET" into a separate token right after the indeks.
     # In such case the unit (e.g., "szt") comes one token later.
+    # IMPORTANT: "-SET" is part of the indeks (not the unit). If we see it here, glue it to indeks.
     if jm_pos < len(tokens):
         t = tokens[jm_pos].upper()
-        if t in {"-SET", "SET"} or (t.startswith("-") and t[1:].isalpha()):
+        if t in {"-SET", "SET"}:
+            if "-SET" not in indeks.upper():
+                indeks = indeks.rstrip("-") + "-SET"
+            jm_pos += 1
+        elif t.startswith("-") and t[1:].isalpha():
+            # Other hyphen-suffixes (rare). Treat them as part of indeks too.
+            if t.upper() != "-SET" and t.upper() != "SET" and t not in indeks:
+                indeks = indeks + t
             jm_pos += 1
 
     if jm_pos >= len(tokens):
@@ -432,6 +488,15 @@ def parse_item_line(line: str) -> dict | None:
         nazwa_extra = (nazwa_extra + ' ' + ' '.join(tail_extra_tokens)).strip()
     nazwa = " ".join(nazwa_tokens).strip()
     nazwa = normalize_whitespace(f"{nazwa} {nazwa_extra}") if nazwa_extra else normalize_whitespace(nazwa)
+
+    # Fallback: some PDFs push "-SET" into the description (Nazwa) instead of placing it right after indeks.
+    # If we see "-SET"/"SET" anywhere in the line AND the description contains "SET/ENGINE",
+    # we still want it in the indeks.
+    if "-SET" not in indeks.upper():
+        has_set_token = any(tok.upper() in {"-SET", "SET"} for tok in tokens)
+        has_set_engine = any("SET/ENGINE" in tok.upper() for tok in tokens)
+        if has_set_token and has_set_engine:
+            indeks = indeks.rstrip("-") + "-SET"
 
     return {
         "Lp.": int(lp),
@@ -921,7 +986,18 @@ def _console_summary_line(status: str, failed: list[str], xlsx_name: str, checke
 
 
 def process_one_pdf(pdf_path: Path):
-    items, unparsed = extract_tables_with_camelot(pdf_path)
+    try:
+        items, unparsed = extract_tables_with_camelot(pdf_path)
+    except Exception as e:
+        # Some PDFs (often 'USŁUGA' / text-only layouts) do not contain a detectable table grid.
+        # In this case Camelot (stream & lattice) returns no tables. We fall back to parsing
+        # invoice positions directly from pdfplumber text.
+        logger.warning(f"[{pdf_path.name}] camelot failed ({e}); falling back to pdfplumber text parsing.")
+        items = extract_items_from_pdf_text(pdf_path, all_pages=True)
+        unparsed = []
+        if items.empty:
+            # Nothing could be parsed even from text -> bubble up and mark as BAD
+            raise
 
     # Fallback: Camelot can miss the top of page-1 table (often Lp 1-8). If we detect
     # missing Lp values, attempt to parse positions from pdfplumber text and merge.
